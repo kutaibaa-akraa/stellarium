@@ -63,6 +63,7 @@ define(["jquery", "api/remotecontrol"],
     var currentOpData = null;
     var currentRawResponse = null;      // Store raw response for toggling
     var currentFormattedHtml = null;    // Store formatted HTML for toggling
+    var currentFormattedNode = null;    // Store safe DOM node for toggling
     var currentDisplayMode = 'formatted'; // 'formatted' or 'raw'		
 		var currentTextDirection = 'ltr'; // 'ltr' or 'rtl'
 		var currentExecutionError = null;  // Set by collectExplorerParams when validation fails
@@ -2774,37 +2775,55 @@ curl -X POST -d "position=[0.12,0.34,0.56]" http://localhost:8090/api/main/focus
 		/**
 		 * Toggle between formatted and raw response display.
 		 * Handles image URLs specially (shows the URL instead of binary data).
+		 *
+		 * Formatted mode prefers the stored DOM node (image responses) and falls
+		 * back to the stored formatted HTML string (JSON/tables/text/HTML/errors).
+		 * Raw mode always renders the raw response text inside an escaped <pre>.
 		 */
 		function toggleResponseDisplay() {
+				var $wrapper = $('#explorer-response-area .response-content-wrapper');
+				if (!$wrapper.length) return;
+
 				if (currentDisplayMode === 'formatted') {
 						// Switch to raw mode
 						currentDisplayMode = 'raw';
-						var $wrapper = $('#explorer-response-area .response-content-wrapper');
-						
-						// Check if it's an image response (raw contains Image: URL)
+
+						var rawText;
 						if (currentRawResponse && currentRawResponse.startsWith('Image:')) {
-								var imageUrl = currentRawResponse.replace('Image:', '').trim();
-								$wrapper.html(
-										'<pre class="raw-response" style="white-space: pre-wrap; word-break: break-word; margin: 0; font-family: monospace; font-size: 12px;">' + 
-										escapeHtml(imageUrl) + 
-										'</pre>'
-								);
+								rawText = currentRawResponse.replace('Image:', '').trim();
 						} else {
-								$wrapper.html(
-										'<pre class="raw-response" style="white-space: pre-wrap; word-break: break-word; margin: 0; font-family: monospace; font-size: 11px;">' + 
-										escapeHtml(currentRawResponse) + 
-										'</pre>'
-								);
+								rawText = currentRawResponse || '';
 						}
+
+						$wrapper.html(
+								'<pre class="raw-response" style="white-space: pre-wrap; word-break: break-word; margin: 0; font-family: monospace; font-size: 12px;">' +
+								escapeHtml(rawText) +
+								'</pre>'
+						);
 						$('#toggle-display-btn').html('[Show Formatted]');
+
 				} else {
 						// Switch to formatted mode
 						currentDisplayMode = 'formatted';
-						$('#explorer-response-area .response-content-wrapper').html(currentFormattedHtml);
+						$wrapper.empty();
+
+						if (currentFormattedNode) {
+								// Image responses: reuse the built DOM node
+								$wrapper.append(currentFormattedNode.clone(true, true));
+						} else if (currentFormattedHtml) {
+								// All other responses: currentFormattedHtml is an HTML string
+								// built exclusively by this module's render helpers, in which
+								// every user-controlled value was escaped via escapeHtml()/
+								// escapeAttr() at construction time. Use .html() so the markup
+								// is rendered instead of shown literally.
+								$wrapper.html(currentFormattedHtml);
+						} else {
+								$wrapper.text('(no formatted content)');
+						}
 						$('#toggle-display-btn').html('[Show Raw]');
 				}
 		}
-		
+
 		// =====================================================================
 		// SKY CULTURE FILE BROWSER
 		// =====================================================================
@@ -3307,36 +3326,6 @@ curl -X POST -d "position=[0.12,0.34,0.56]" http://localhost:8090/api/main/focus
         
         $('#toggle-display-btn').off('click').on('click', function() { toggleResponseDisplay(); });
         $('#copy-response-btn').off('click').on('click', function() { copyResponse(); });
-    }
-
-    /**
-     * Format a JSON response for display with syntax highlighting.
-     * Handles both objects and arrays, with proper indentation.
-     * 
-     * @param {string} responseText - The raw response text from the server
-     * @returns {string} Formatted HTML string with syntax highlighting
-     */
-    function formatResponse(responseText) {
-        if (!responseText || responseText.trim() === '') {
-            return '<span style="color: rgb(150,150,150);">(empty response)</span>';
-        }
-        
-        var trimmed = responseText.trim();
-        var formattedHtml = '';
-        
-        // Try to parse as JSON
-        try {
-            var parsed = JSON.parse(trimmed);
-            formattedHtml = formatJsonValue(parsed, 0);
-            return '<div class="json-viewer">' + formattedHtml + '</div>';
-        } catch(e) {
-            // Not valid JSON, check if it's an HTML response
-            if (trimmed.startsWith('<') && trimmed.includes('>')) {
-                return '<div class="html-response">' + trimmed + '</div>';
-            }
-            // Plain text response
-            return '<pre style="white-space: pre-wrap; margin: 0;">' + escapeHtml(trimmed) + '</pre>';
-        }
     }
 
 		/**
@@ -4856,20 +4845,6 @@ curl -X POST -d "position=[0.12,0.34,0.56]" http://localhost:8090/api/main/focus
 				}
 		}
 
-		/**
-		 * Create a suggestion button with consistent styling.
-		 */
-		function createExplorerSuggestionButton(text, symbol, onClick, title) {
-				var $btn = $('<button type="button" class="suggestion-btn jquerybutton"></button>');
-				$btn.html('<span class="suggestion-btn-icon">' + (symbol || '') + '</span> ' + text);
-				if (title) $btn.attr('title', title);
-				$btn.on('click', function(e) {
-						e.preventDefault();
-						onClick();
-				});
-				return $btn;
-		}
-
     // =====================================================================
     // REQUEST EXECUTION
     // =====================================================================
@@ -5029,6 +5004,18 @@ curl -X POST -d "position=[0.12,0.34,0.56]" http://localhost:8090/api/main/focus
 				return params;
 		}
 		
+		function sanitizeDisplayUrl(url) {
+				if (!url || typeof url !== 'string') return '';
+ 				var trimmed = url.trim();
+ 				// Reject obvious dangerous content for DOM attribute contexts.
+ 				if (/[<>"'`]/.test(trimmed)) return '';
+ 				if (/[\u0000-\u001F\u007F\s]/.test(trimmed)) return '';
+ 				if (/^(?:javascript|data|vbscript):/i.test(trimmed)) return '';
+ 				// Only allow same-origin API-relative paths.
+ 				if (trimmed.indexOf('/api/') !== 0) return '';
+ 				return trimmed;
+		}		
+		
 		/**
 		 * Execute the current API request and display the response.
 		 * 
@@ -5094,9 +5081,6 @@ curl -X POST -d "position=[0.12,0.34,0.56]" http://localhost:8090/api/main/focus
 				// Check if this is a time operation that needs timerate conversion
 				var isTimeOperation = (currentOperation === 'time');
 				
-				// Use the declared responseType as a HINT, but let Content-Type override it
-				var declaredResponseType = op.responseType || 'auto';
-				
 				// Check if html flag is present (for scripts/info endpoint)
 				var hasHtmlFlag = params.html === true;
 				if (hasHtmlFlag) {
@@ -5104,6 +5088,7 @@ curl -X POST -d "position=[0.12,0.34,0.56]" http://localhost:8090/api/main/focus
 						delete params.html;
 				}
 				
+				// Use the declared responseType as a HINT, but let Content-Type override it
 				// Declared response type for this operation (used by formatResponseByType)
 				var declaredResponseType = op.responseType || 'auto';
 				
@@ -5156,9 +5141,9 @@ curl -X POST -d "position=[0.12,0.34,0.56]" http://localhost:8090/api/main/focus
 								if (filePath) {
 										fullPath += encodeURIComponent(filePath);
 								}
-								if (!sceneId && !filePath) {
+								/*if (!sceneId && !filePath) {
 										fullPath += '/';
-								}
+								}*/
 								
 								console.log('[ApiExplorer] Scenery3D description path:', fullPath);
 						}
@@ -5219,15 +5204,52 @@ curl -X POST -d "position=[0.12,0.34,0.56]" http://localhost:8090/api/main/focus
 						currentRawResponse = 'Image: ' + imageUrl;
 						currentDisplayMode = 'formatted';
 						
-						var formattedContent = '<div class="image-response-container" style="text-align:center;padding:10px;">' +
-								'<div style="margin-bottom:10px;font-size:12px;color:#FD971F;">' + escapeHtml(requestedFilePath) + '</div>' +
-								'<img src="' + imageUrl + '" alt="' + escapeHtml(requestedFilePath) + '" style="max-width:100%;max-height:70vh;border:1px solid #ccc;border-radius:4px;" onerror="this.style.display=\'none\';this.parentElement.innerHTML=\'<div style=\\\'color:#888;padding:20px;\\\'><strong>Image not available</strong><br>Could not load: ' + escapeHtml(requestedFilePath) + '</div>\'">' +
-								'<div style="margin-top:10px;color:#888;font-size:11px;">' +
-								'URL: <a href="' + imageUrl + '" target="_blank" style="color:#66D9EF;">' + escapeHtml(imageUrl) + '</a>' +
-								'</div>' +
-								'</div>';
+						var safeImageUrl = sanitizeDisplayUrl(imageUrl);
+						var $formattedContainer = $('<div class="image-response-container"></div>').css({
+								'text-align': 'center',
+								'padding': '10px'
+						});
+						var $title = $('<div></div>').css({
+								'margin-bottom': '10px',
+								'font-size': '12px',
+								'color': '#FD971F'
+						}).text(requestedFilePath);
+						var $img = $('<img/>').attr('alt', requestedFilePath).css({
+								'max-width': '100%',
+								'max-height': '70vh',
+								'border': '1px solid #ccc',
+								'border-radius': '4px'
+						});
+						var $urlLine = $('<div></div>').css({
+								'margin-top': '10px',
+								'color': '#888',
+								'font-size': '11px'
+						});
+						var $urlLabel = $('<span></span>').text('URL: ');
+						var $urlLink = $('<a target="_blank" style="color:#66D9EF;"></a>');
 						
-						currentFormattedHtml = formattedContent;
+						if (safeImageUrl) {
+								$img.attr('src', safeImageUrl);
+								$urlLink.attr('href', safeImageUrl).text(safeImageUrl);
+						} else {
+								$urlLink.text('Invalid image URL');
+						}
+						
+						$img.on('error', function() {
+								$(this).hide();
+								$formattedContainer.append(
+										$('<div></div>').css({'color': '#888', 'padding': '20px'})
+												.append($('<strong></strong>').text('Image not available'))
+												.append('<br>')
+												.append(document.createTextNode('Could not load: ' + requestedFilePath))
+								);
+						});
+						
+						$urlLine.append($urlLabel).append($urlLink);
+						$formattedContainer.append($title).append($img).append($urlLine);
+						
+						currentFormattedNode = $formattedContainer;
+						currentFormattedHtml = null;
 						
 						$responseArea.html(
 								'<div class="response-toolbar">' +
@@ -5241,11 +5263,11 @@ curl -X POST -d "position=[0.12,0.34,0.56]" http://localhost:8090/api/main/focus
 								'<button class="copy-btn jquerybutton" id="copy-response-btn">Copy URL</button>' +
 								'</div>' +
 								'</div>' +
-								'<div class="response-content-wrapper" style="direction:ltr;">' +
-								formattedContent +
-								'</div>'
+								'<div class="response-content-wrapper" style="direction:ltr;"></div>'
 						);
-						
+
+						// Append the built DOM node directly (safe: built via jQuery .text()/.attr() only)
+						$responseArea.find('.response-content-wrapper').append($formattedContainer);
 						$('#toggle-display-btn').off('click').on('click', function() { toggleResponseDisplay(); });
 						$('#toggle-dir-btn').off('click').on('click', function() { toggleResponseDirection(); });
 						$('#copy-response-btn').off('click').on('click', function() { copyResponse(); });
@@ -5564,10 +5586,14 @@ curl -X POST -d "position=[0.12,0.34,0.56]" http://localhost:8090/api/main/focus
 				var isScenery3dDescription = (currentService === 'scenery3d' && currentOperation === 'scenedescription');
 				
 				if (isScenery3dDescription) {
-						// Extract sceneId and file from params
-						var sceneId = params.sceneId || '';
-						var filePath = params.file || '';
-						
+						// Read sceneId / filePath from the operation's declared parameters:
+						//   id   (required) → scene ID
+						//   path (optional) → file path inside the scene folder
+						//   file (optional) → alias for "path" (backward compatibility)
+						// "sceneId" is also accepted as a legacy alias.
+						var sceneId  = params.id   || params.sceneId || '';
+						var filePath = params.path || params.file    || '';
+
 						// Build the path: /api/scenery3d/scenedescription/{sceneId}/{file}
 						fullPath = 'scenery3d/scenedescription/';
 						if (sceneId) {
@@ -5576,15 +5602,16 @@ curl -X POST -d "position=[0.12,0.34,0.56]" http://localhost:8090/api/main/focus
 						if (filePath) {
 								fullPath += encodeURIComponent(filePath);
 						}
-						// If no sceneId is provided, we still need the trailing slash
-						if (!sceneId && !filePath) {
-								fullPath += '/';
-						}
-						
-						// Remove from params (they are in the path)
+
+						// Remove ALL aliases from the query params — these values are now
+						// embedded in the path. Sending them again as query parameters would
+						// duplicate the data and violate the endpoint's "do not use both forms"
+						// contract.
+						delete convertedParams.id;
 						delete convertedParams.sceneId;
+						delete convertedParams.path;
 						delete convertedParams.file;
-						
+
 						console.log('[ApiExplorer] Scenery3D description path:', fullPath);
 				} else {
 						// Use centralized path builder (respects overridePath and trailingSlash)
